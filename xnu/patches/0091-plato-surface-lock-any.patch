@@ -1,0 +1,30 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..5991723 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -803,7 +803,14 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+ 	return kIOReturnSuccess;
+ }
+ 
+-/* Retained surface this client created or looked up, or NULL. */
++/*
++ * Retained surface for the lock / unlock traps, or NULL: one this client holds,
++ * else any live surface with that id. The traps only read or bump the seed;
++ * CA renders snapshots into surfaces SpringBoard created, and a failed lock
++ * made CA::OGL::SWContext::make_buffer_current skip the destination, so every
++ * server-rendered snapshot stayed black. (No new strings or globals here: the
++ * builds that added some did not boot, see plato-port NOTES v20.)
++ */
+ static SweetSurface *
+ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+ {
+@@ -818,6 +825,9 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+ 		}
+ 	}
+ 	IOLockUnlock(lock);
++	if (s == NULL) {
++		s = sweet_surface_copy(id);
++	}
+ 	return s;
+ }
+ 

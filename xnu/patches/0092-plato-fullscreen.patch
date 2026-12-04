@@ -1,0 +1,101 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0944626..d662b53 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -188,8 +188,8 @@ AppleCLCD::start(IOService *provider)
+ 	fLogicalH = fHeight;
+ 	/*
+ 	 * PLATO: also on panels larger than the iPhone X (Xiaomi 12T 1220x2712):
+-	 * 1220x2712 @3x is no real iPhone screen class, so present 1125x2436 and
+-	 * centre it (present() handles negative fOffX/fOffY).
++	 * 1220x2712 @3x is no real iPhone screen class, so present 1125x2436;
++	 * present() stretches it over the whole panel.
+ 	 */
+ 	if (!native) {
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+@@ -458,9 +458,19 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
+-		/* Logical (presented) display coordinates -> panel coordinates. */
+-		dx -= fOffX;
+-		dy -= fOffY;
++		/*
++		 * PLATO: a panel larger than the presented display (12T 1220x2712,
++		 * presented 1125x2436) shows it stretched over the whole panel
++		 * (nearest pixel); SweetHID maps touches the same way. Otherwise
++		 * logical (presented) display coordinates -> panel coordinates.
++		 */
++		bool stretch = fWidth > fLogicalW && fHeight > fLogicalH;
++		int32_t lim_w = (int32_t)(stretch ? fLogicalW : fWidth);
++		int32_t lim_h = (int32_t)(stretch ? fLogicalH : fHeight);
++		if (!stretch) {
++			dx -= fOffX;
++			dy -= fOffY;
++		}
+ 		if (dx < 0) {
+ 			sx -= dx;
+ 			w += dx;
+@@ -477,11 +487,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (h > (int32_t)s->height - sy) {
+ 			h = (int32_t)s->height - sy;
+ 		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
++		if (w > lim_w - dx) {
++			w = lim_w - dx;
+ 		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
++		if (h > lim_h - dy) {
++			h = lim_h - dy;
+ 		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
+@@ -489,7 +499,29 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
+-		if (src != 0 && bpe == 4) {
++		if (src != 0 && bpe == 4 && stretch) {
++			/* Panel rect of the layer; each panel pixel takes the logical
++			 * pixel under its centre (16.16 fixed point across a row). */
++			const uint8_t *sb = (const uint8_t *)src + s->offset;
++			uint64_t lw = fLogicalW, lh = fLogicalH;
++			int32_t px0 = (int32_t)((uint64_t)dx * fWidth / lw);
++			int32_t px1 = (int32_t)((uint64_t)(dx + w) * fWidth / lw);
++			int32_t py0 = (int32_t)((uint64_t)dy * fHeight / lh);
++			int32_t py1 = (int32_t)((uint64_t)(dy + h) * fHeight / lh);
++			uint64_t step = (lw << 16) / fWidth;
++			uint64_t ax0 = (((2 * (uint64_t)px0 + 1) * lw) << 16) / (2 * (uint64_t)fWidth);
++			for (int32_t py = py0; py < py1; py++) {
++				int32_t ly = (int32_t)((2 * (uint64_t)py + 1) * lh / (2 * (uint64_t)fHeight)) - dy;
++				ly = ly < 0 ? 0 : (ly >= h ? h - 1 : ly);
++				const uint32_t *srow = (const uint32_t *)(sb + (uint64_t)(sy + ly) * s->bytesPerRow) + sx;
++				uint32_t *drow = (uint32_t *)(dst + (uint64_t)py * fRowBytes);
++				uint64_t ax = ax0;
++				for (int32_t px = px0; px < px1; px++, ax += step) {
++					int32_t lx = (int32_t)(ax >> 16) - dx;
++					drow[px] = srow[lx < 0 ? 0 : (lx >= w ? w - 1 : lx)];
++				}
++			}
++		} else if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index a4783c5..c0b1e06 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -476,6 +476,11 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	 * panel is larger, as on plato); clamp touches outside it to its edge. */
+ 	int ox = (fLogicalW - pw) / 2, oy = (fLogicalH - ph) / 2;
+ 	int64_t lx = x + ox, ly = y + oy;
++	if (pw > fLogicalW && ph > fLogicalH) {
++		/* PLATO: the display is stretched over the whole larger panel. */
++		lx = (int64_t)x * fLogicalW / pw;
++		ly = (int64_t)y * fLogicalH / ph;
++	}
+ 	lx = lx < 0 ? 0 : (lx > fLogicalW - 1 ? fLogicalW - 1 : lx);
+ 	ly = ly < 0 ? 0 : (ly > fLogicalH - 1 ? fLogicalH - 1 : ly);
+ 	IOFixed nx = (IOFixed)((lx << 16) / fLogicalW);

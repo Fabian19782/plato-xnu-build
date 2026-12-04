@@ -1,0 +1,171 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3008032..0944626 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -116,12 +116,28 @@ public:
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	/*
++	 * PLATO page flip: the plato shim's panel refresher (a CPU outside
++	 * xnu) re-points the display layers between frames. Boot-arg
++	 * platoflip=PA of its mailbox: [0] 'FLIP', [1] req = seq << 8 | buffer,
++	 * [2] done (req applied and sent), [3] frames sent. Three panel buffers
++	 * (LK's video memory): copy into one the panel is not reading, then
++	 * request it. Without the boot-arg, frames are copied into buffer 0.
++	 */
++	volatile uint32_t *fFlipMB;
++	IOMemoryMap  *fFlipMBMap;
++	IOMemoryMap  *fBufMap[3];
++	uintptr_t     fBuf[3];
++	uint32_t      fFlipSeq, fFlipReq;
++	bool          fFlipCleared;
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void setupFlip(void);
++	uintptr_t shownPixels(void);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -192,6 +208,7 @@ AppleCLCD::start(IOService *provider)
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
++	setupFlip();
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+ 		IOLog("SWEET FB: no vsync timer\n");
+@@ -237,8 +254,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
++			uintptr_t shown = fb->shownPixels();
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				volatile uint32_t *row = (volatile uint32_t *)(shown + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+@@ -247,7 +265,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	/* PLATO flip: one request in flight at most (else a buffer could be reused while shown). */
++	bool busy = fb->fFlipMB != NULL && fb->fFlipMB[2] != fb->fFlipMB[1];
++	bool flush = fb->fDirty && !busy && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -294,6 +314,62 @@ get32(const uint8_t *p, uint32_t off)
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
++#define SWEET_FLIP_MAGIC        0x50494c46u     /* "FLIP" */
++
++void
++AppleCLCD::setupFlip(void)
++{
++	uint64_t pa = 0;
++	if (!PE_parse_boot_argn("platoflip", &pa, sizeof(pa)) || pa == 0 || (pa & 0xfff)) {
++		return;
++	}
++	/* LK allocates whole frames of 32-line aligned height (2712 -> 2720). */
++	uint64_t frame = (uint64_t)((fHeight + 31) & ~31u) * fRowBytes;
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, 0x1000, kIODirectionInOut);
++	fFlipMBMap = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
++	OSSafeReleaseNULL(md);
++	if (fFlipMBMap == NULL) {
++		IOLog("SWEET FB: flip mailbox map failed\n");
++		return;
++	}
++	volatile uint32_t *mb = (volatile uint32_t *)fFlipMBMap->getVirtualAddress();
++	if (mb[0] != SWEET_FLIP_MAGIC) {
++		IOLog("SWEET FB: flip mailbox at 0x%llx has no magic (0x%x)\n", pa, mb[0]);
++		OSSafeReleaseNULL(fFlipMBMap);
++		return;
++	}
++	fBuf[0] = fPixels;
++	for (int i = 1; i < 3; i++) {
++		md = IOMemoryDescriptor::withPhysicalAddress(fPhys + frame * (uint64_t)i,
++		    (IOByteCount)((frame + 0x3fffULL) & ~0x3fffULL), kIODirectionInOut);
++		fBufMap[i] = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++		OSSafeReleaseNULL(md);
++		if (fBufMap[i] == NULL) {
++			IOLog("SWEET FB: flip buffer %d map failed\n", i);
++			for (int j = 1; j < i; j++) {
++				OSSafeReleaseNULL(fBufMap[j]);
++			}
++			OSSafeReleaseNULL(fFlipMBMap);
++			return;
++		}
++		fBuf[i] = (uintptr_t)fBufMap[i]->getVirtualAddress();
++	}
++	fFlipReq = mb[1] & 0xff;
++	fFlipSeq = mb[1] >> 8;
++	fFlipMB = mb;
++	IOLog("SWEET FB: page flip via shim mailbox 0x%llx, 3 buffers, frame 0x%llx\n", pa, frame);
++}
++
++uintptr_t
++AppleCLCD::shownPixels(void)
++{
++	if (fFlipMB == NULL) {
++		return fPixels;
++	}
++	uint32_t done = fFlipMB[2] & 0xff;
++	return fBuf[done < 3 ? done : 0];
++}
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+@@ -317,6 +393,24 @@ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	uintptr_t dst = fPixels;
++	uint32_t back = 0;
++
++	if (fFlipMB != NULL) {
++		if (!fFlipCleared) {
++			/* Old LK screens / console text in the border strips: clear once. */
++			for (int i = 0; i < 3; i++) {
++				bzero((void *)fBuf[i], (size_t)fRowBytes * fHeight);
++			}
++			fFlipCleared = true;
++		}
++		/* A buffer that is neither shown nor waiting to be shown. */
++		uint32_t done = fFlipMB[2] & 0xff;
++		while (back == done || back == fFlipReq) {
++			back++;
++		}
++		dst = fBuf[back];
++	}
+ 
+ 
+ 	if (!fConsolePaused) {
+@@ -397,13 +491,18 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
+ 		}
+ 		s->release();
+ 	}
++	if (fFlipMB != NULL) {
++		__asm__ volatile ("dsb sy" ::: "memory"); /* frame in memory before the request */
++		fFlipReq = back;
++		fFlipMB[1] = (++fFlipSeq << 8) | back;
++	}
+ }
+ 
+ bool

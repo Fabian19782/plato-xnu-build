@@ -1,0 +1,176 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c3c9f8b..d3cc418 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -353,6 +353,153 @@ ufs_find_partition(const char *want)
+ 	return ENOENT;
+ }
+ 
++/*
++ * PLATO (Xiaomi 12T, MT6895): MediaTek LK powers the UFS link down before
++ * the kernel jump (first command: OCS 5 / UIC error / PWR_FATAL_ERROR), so
++ * with boot-arg ufsreinit=1 the host and link are re-initialised like
++ * Linux ufs-mediatek.c does: device reset (SiP SMC), HCE cycle, UniPro LPM
++ * off, TX LCC off, deep stall off, DME_LINKSTARTUP; after the list
++ * takeover NOP OUT and fDeviceInit. Proven bare metal in the plato shim (P20).
++ */
++#define REG_UCMDARG1    0x94
++#define REG_UCMDARG2    0x98
++#define REG_UCMDARG3    0x9c
++#define REG_UICCMD      0x90
++#define REG_MTK_XOUFS   0x140
++#define IS_UCCS         (1u << 10)
++#define MTK_SIP_UFS_CONTROL     0xC2000276ULL
++#define MTK_SIP_UFS_DEVICE_RESET (1ULL << 1)
++
++static uint64_t
++ufs_mtk_smc(uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = MTK_SIP_UFS_CONTROL;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
++	    "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++/* UIC command; returns the result code (ARG2[7:0]) or 0xff on timeout. */
++static uint32_t
++ufs_uic(uint32_t op, uint32_t arg1, uint32_t arg3, uint32_t *out3)
++{
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	ufs_wr(REG_UCMDARG1, arg1);
++	ufs_wr(REG_UCMDARG2, 0);
++	ufs_wr(REG_UCMDARG3, arg3);
++	ufs_wr(REG_UICCMD, op);
++	for (int i = 0; i < 50000 && !(ufs_rd(REG_IS) & IS_UCCS); i++) {
++		delay(10);
++	}
++	if (!(ufs_rd(REG_IS) & IS_UCCS)) {
++		return 0xff;
++	}
++	if (out3) {
++		*out3 = ufs_rd(REG_UCMDARG3);
++	}
++	ufs_wr(REG_IS, IS_UCCS);
++	return ufs_rd(REG_UCMDARG2) & 0xff;
++}
++
++#define MIB(a, s)       (((uint32_t)(a) << 16) | (s))
++
++static int
++ufs_mtk_relink(void)
++{
++	ufs_wr(REG_HCE, 0);
++	delay(2000);
++	ufs_mtk_smc(MTK_SIP_UFS_DEVICE_RESET, 0);
++	delay(20);
++	ufs_mtk_smc(MTK_SIP_UFS_DEVICE_RESET, 1);
++	delay(15000);
++	ufs_wr(REG_MTK_XOUFS, ufs_rd(REG_MTK_XOUFS) | 0x80);
++	ufs_wr(REG_HCE, 1);
++	for (int i = 0; i < 1000 && !(ufs_rd(REG_HCE) & 1); i++) {
++		delay(100);
++	}
++	if (!(ufs_rd(REG_HCE) & 1)) {
++		printf("SWEET UFS: relink: HCE did not come up\n");
++		return ENXIO;
++	}
++	delay(1000);
++	uint32_t spc = 0;
++	uint32_t r1 = ufs_uic(0x02, MIB(0xD0A8, 0), 0, NULL);          /* UniPro LPM off */
++	uint32_t r2 = ufs_uic(0x02, MIB(0x155E, 0), 0, NULL);          /* PA_Local_TX_LCC_Enable */
++	uint32_t r3 = ufs_uic(0x01, MIB(0xD0A6, 0), 0, &spc);          /* VS_SAVEPOWERCONTROL */
++	if (!r3) {
++		ufs_uic(0x02, MIB(0xD0A6, 0), spc & ~(1u << 6), NULL);  /* deep stall off */
++	}
++	uint32_t ls = 0xff;
++	for (int i = 0; i < 3; i++) {
++		ls = ufs_uic(0x16, 0, 0, NULL);                        /* DME_LINKSTARTUP */
++		if (ls == 0 && (ufs_rd(REG_HCS) & HCS_DP)) {
++			break;
++		}
++		delay(5000);
++	}
++	printf("SWEET UFS: relink: lpm %u lcc %u spc %u/0x%x linkstartup %u hcs 0x%x\n",
++	    r1, r2, r3, spc, ls, ufs_rd(REG_HCS));
++	return (ls == 0 && (ufs_rd(REG_HCS) & HCS_DP)) ? 0 : EIO;
++}
++
++/* One non-SCSI UPIU (NOP OUT / QUERY) in slot 0, no data. */
++static int
++ufs_raw_upiu(const uint8_t upiu[32], uint8_t want)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++	memcpy(ucd->cmd, upiu, 32);
++	utrd->dw0 = (1u << 28) | (1u << 24);
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_UTRLDBR, 1);
++	for (int i = 0; i < 100000 && (ufs_rd(REG_UTRLDBR) & 1); i++) {
++		delay(10);
++	}
++	if (ufs_rd(REG_UTRLDBR) & 1) {
++		ufs_wr(REG_UTRLCLR, ~1u);
++		return ETIMEDOUT;
++	}
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	return ((utrd->dw2 & 0xff) == 0 && ucd->resp[0] == want) ? 0 : EIO;
++}
++
++static int
++ufs_mtk_device_init(void)
++{
++	static const uint8_t nop[32] = { 0x00, 0, 0, 0x55 };
++	int e = EIO;
++	for (int i = 0; i < 3 && (e = ufs_raw_upiu(nop, 0x20)); i++) {
++		delay(1000);
++	}
++	if (e) {
++		printf("SWEET UFS: NOP OUT failed (%d)\n", e);
++		return e;
++	}
++	uint8_t q[32] = { 0x16, 0, 0, 0x56, 0, 0x81 };
++	q[12] = 0x06;   /* SET FLAG */
++	q[13] = 0x01;   /* fDeviceInit */
++	e = ufs_raw_upiu(q, 0x36);
++	delay(500000);
++	printf("SWEET UFS: NOP ok, fDeviceInit %s\n", e ? "failed" : "set");
++	return 0;
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -621,8 +768,16 @@ sweet_ufs_init(void)
+ 	su.lun = 0;
+ 	su.secsize = DEV_BSIZE;
+ 
++	uint32_t reinit = 0;
++	PE_parse_boot_argn("ufsreinit", &reinit, sizeof(reinit));
+ 	lck_mtx_lock(&sweet_ufs_lock);
+-	error = ufs_take_over_host();
++	error = reinit ? ufs_mtk_relink() : 0;
++	if (!error) {
++		error = ufs_take_over_host();
++	}
++	if (!error && reinit) {
++		error = ufs_mtk_device_init();
++	}
+ 	if (!error) {
+ 		/*
+ 		 * PLATO: Qualcomm keeps userdata on LUN 0; MediaTek (Xiaomi 12T) on LUN 2

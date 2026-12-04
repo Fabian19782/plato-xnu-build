@@ -1,0 +1,539 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..7d4e758 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/plato_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/plato_touch.c b/bsd/dev/plato_touch.c
+new file mode 100644
+index 0000000..a4eed99
+--- /dev/null
++++ b/bsd/dev/plato_touch.c
+@@ -0,0 +1,446 @@
++/*
++ * PLATO (Xiaomi 12T, MT6895) touch: Goodix GT9916 (Berlin-D) on SPI2.
++ * Polled from one kernel thread, reported through sweet_hid_touch()
++ * (iokit/Kernel/arm/hid/SweetHID.cpp) in 1220x2712 panel pixels.
++ *
++ * Proven bare metal first (plato-port shim P27). Register facts from the
++ * Xiaomi bsp-plato-s-oss kernel: drivers/spi/spi-mt65xx.c (mt6983 compat:
++ * ipm_design, enhance_timing, polled FIFO), drivers/input/touchscreen/
++ * goodix_9916/goodix_brl_{spi,hw}.c, drivers/pinctrl/mediatek/
++ * pinctrl-mt6895.c, drivers/clk/mediatek/clk-mt6895{,-peri}.c and the
++ * phone's device tree (reset GPIO3, irq GPIO135, iovdd GPIO118, avdd
++ * GPIO212, SPI2 pins GPIO109-112 mode 1).
++ *
++ * No firmware or config upload: the IC runs the firmware in its flash.
++ * Only IC write: 0 to the touch data status byte after each event.
++ * Boot-args: platotouch=0 disables, platotouchms=N poll period (default 8).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern int sweet_touch_panel_w, sweet_touch_panel_h;
++void plato_touch_init(void);
++
++#define PT_GPIO_PA      0x10005000u
++#define PT_TOPCK_PA     0x10000000u
++#define PT_PERAO_PA     0x11036000u
++#define PT_SPI_PA       0x11012000u
++
++#define GPIO_DIR(p)     (0x000u + ((p) / 32u) * 0x10u)
++#define GPIO_DOUT(p)    (0x100u + ((p) / 32u) * 0x10u)
++#define GPIO_DIN(p)     (0x200u + ((p) / 32u) * 0x10u)
++#define GPIO_MODE(p)    (0x300u + ((p) / 8u) * 0x10u)
++#define PIN_RST         3u
++#define PIN_IRQ         135u
++#define PIN_IOVDD       118u
++#define PIN_AVDD        212u
++
++#define CLK_CFG_UPDATE  0x004u
++#define CLK_CFG_7       0x080u
++#define CLK_CFG_7_CLR   0x088u
++#define SPI_MUX_MASK    ((7u << 16) | (1u << 23))  /* spi_sel 26 MHz, ungated */
++#define SPI_MUX_UPD     (1u << 30)
++#define PERAO_CG0       0x3cu
++#define SPI2_CG         (1u << 19)                 /* 1 = gated */
++
++#define S_CFG0          0x00u
++#define S_CFG1          0x04u
++#define S_TX            0x10u
++#define S_RX            0x14u
++#define S_CMD           0x18u
++#define S_ST0           0x1cu
++#define S_ST1           0x20u
++#define S_PAD           0x24u
++#define S_CFG2          0x28u
++#define S_CFG3          0x40u
++#define CMD_ACT         (1u << 0)
++#define CMD_RST         (1u << 2)
++#define CMD_PAUSE_EN    (1u << 4)
++#define CMD_CLEAR       ((7u << 22) | (1u << 21) | (3u << 8) | (3u << 14) | \
++                         (1u << 7) | (1u << 6) | (3u << 10) | (1u << 5) | \
++                         (3u << 16) | CMD_ACT)
++#define CMD_SET         ((1u << 19) | (1u << 12) | (1u << 13)) /* nonidle, MSB first */
++#define CFG3_HALF_EN    (1u << 3)
++#define SCK_TIME        3u   /* 26 MHz / 6 = 4.3 MHz */
++
++#define GT_W            12200u  /* goodix,panel-max-x/y: 10x panel pixels */
++#define GT_H            27120u
++#define PANEL_W         1220
++#define PANEL_H         2712
++#define PT_MAX          10u
++
++static struct {
++	vm_offset_t gpio, topck, perao, spi;
++	bool started;
++	uint32_t data_addr, active, timeouts;
++	int x[PT_MAX], y[PT_MAX];
++} pt;
++static int pt_chan;
++
++static inline uint32_t
++pt_rd(vm_offset_t b, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(b + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++pt_wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++pt_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&pt_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++pt_gpio_mode(unsigned p, unsigned m)
++{
++	unsigned sh = (p % 8u) * 4u;
++	pt_wr(pt.gpio, GPIO_MODE(p), (pt_rd(pt.gpio, GPIO_MODE(p)) & ~(0xfu << sh)) | (m << sh));
++}
++
++static void
++pt_gpio_out(unsigned p, int v)
++{
++	uint32_t bit = 1u << (p % 32u), d = pt_rd(pt.gpio, GPIO_DOUT(p));
++	pt_wr(pt.gpio, GPIO_DOUT(p), v ? (d | bit) : (d & ~bit)); /* latch first */
++	pt_wr(pt.gpio, GPIO_DIR(p), pt_rd(pt.gpio, GPIO_DIR(p)) | bit);
++}
++
++static void
++pt_spi_reset(void)
++{
++	pt_wr(pt.spi, S_CMD, pt_rd(pt.spi, S_CMD) | CMD_RST);
++	pt_wr(pt.spi, S_CMD, pt_rd(pt.spi, S_CMD) & ~CMD_RST);
++}
++
++/* One full-duplex FIFO transfer (<= 32 bytes), CS held (pause mode), polled. */
++static int
++pt_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
++	if (!len || len > 32u) {
++		return EINVAL;
++	}
++	pt_wr(pt.spi, S_CMD, (pt_rd(pt.spi, S_CMD) & ~CMD_CLEAR) | CMD_SET);
++	pt_wr(pt.spi, S_PAD, 0);
++	pt_wr(pt.spi, S_CMD, pt_rd(pt.spi, S_CMD) | CMD_PAUSE_EN);
++	uint32_t cs = SCK_TIME * 2u;
++	pt_wr(pt.spi, S_CFG2, (SCK_TIME - 1u) | ((SCK_TIME - 1u) << 16));
++	pt_wr(pt.spi, S_CFG0, (cs - 1u) | ((cs - 1u) << 16));
++	pt_wr(pt.spi, S_CFG1, (pt_rd(pt.spi, S_CFG1) & ~0xffu) | (cs - 1u));
++	pt_wr(pt.spi, S_CFG3, pt_rd(pt.spi, S_CFG3) & ~(CFG3_HALF_EN | 3u));
++	pt_wr(pt.spi, S_CFG1, (pt_rd(pt.spi, S_CFG1) & ~0xffffff00u) | ((len - 1u) << 16));
++	for (unsigned i = 0; i < len; i += 4) {
++		uint32_t w = 0;
++		for (unsigned j = 0; j < 4 && i + j < len; j++) {
++			w |= (uint32_t)tx[i + j] << (8u * j);
++		}
++		pt_wr(pt.spi, S_TX, w);
++	}
++	pt_wr(pt.spi, S_CMD, pt_rd(pt.spi, S_CMD) | CMD_ACT);
++	int err = 0;
++	unsigned spins = 0;
++	while (pt_rd(pt.spi, S_ST1) == 0) {
++		if (++spins > 10000u) { /* ~10 ms; a 32-byte transfer takes ~60 us */
++			err = ETIMEDOUT;
++			pt.timeouts++;
++			break;
++		}
++		delay(1);
++	}
++	(void)pt_rd(pt.spi, S_ST0);
++	if (!err && rx) {
++		for (unsigned i = 0; i < len; i += 4) {
++			uint32_t w = pt_rd(pt.spi, S_RX);
++			for (unsigned j = 0; j < 4 && i + j < len; j++) {
++				rx[i + j] = (uint8_t)(w >> (8u * j));
++			}
++		}
++	}
++	pt_wr(pt.spi, S_CMD, pt_rd(pt.spi, S_CMD) & ~CMD_PAUSE_EN);
++	pt_spi_reset();
++	return err;
++}
++
++/* Berlin-D read: F1 + addr32 BE + 3 dummy bytes, then data (<= 24 per CS). */
++static int
++pt_read(uint32_t addr, uint8_t *buf, unsigned len)
++{
++	uint8_t tx[32], rx[32];
++	while (len) {
++		unsigned n = len > 24u ? 24u : len;
++		bzero(tx, sizeof(tx));
++		tx[0] = 0xf1;
++		tx[1] = (uint8_t)(addr >> 24);
++		tx[2] = (uint8_t)(addr >> 16);
++		tx[3] = (uint8_t)(addr >> 8);
++		tx[4] = (uint8_t)addr;
++		tx[5] = tx[6] = tx[7] = 0xff;
++		int err = pt_xfer(tx, rx, 8u + n);
++		if (err) {
++			return err;
++		}
++		bcopy(rx + 8, buf, n);
++		buf += n;
++		addr += n;
++		len -= n;
++	}
++	return 0;
++}
++
++static int
++pt_write(uint32_t addr, const uint8_t *data, unsigned len)
++{
++	uint8_t tx[32];
++	if (len > 27u) {
++		return EINVAL;
++	}
++	tx[0] = 0xf0;
++	tx[1] = (uint8_t)(addr >> 24);
++	tx[2] = (uint8_t)(addr >> 16);
++	tx[3] = (uint8_t)(addr >> 8);
++	tx[4] = (uint8_t)addr;
++	bcopy(data, tx + 5, len);
++	return pt_xfer(tx, NULL, 5u + len);
++}
++
++static bool
++pt_sum_ok(const uint8_t *b, unsigned len)
++{
++	uint32_t s = 0;
++	if (len < 3) {
++		return false;
++	}
++	for (unsigned i = 0; i < len - 2; i++) {
++		s += b[i];
++	}
++	return (s & 0xffffu) == (uint32_t)(b[len - 2] | (b[len - 1] << 8));
++}
++
++static uint32_t
++pt_le32(const uint8_t *p)
++{
++	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static void
++pt_report(uint32_t mask, const int *x, const int *y)
++{
++	for (unsigned id = 0; id < PT_MAX; id++) {
++		uint32_t bit = 1u << id;
++		if (mask & bit) {
++			if (!(pt.active & bit) || x[id] != pt.x[id] || y[id] != pt.y[id]) {
++				sweet_hid_touch((int)id, 1, x[id], y[id]);
++			}
++			pt.x[id] = x[id];
++			pt.y[id] = y[id];
++		} else if (pt.active & bit) {
++			sweet_hid_touch((int)id, 0, pt.x[id], pt.y[id]);
++		}
++	}
++	pt.active = mask;
++}
++
++/* One poll: header + first point (19 bytes), the rest if more fingers. */
++static int
++pt_poll(void)
++{
++	uint8_t b[8 + 8 * PT_MAX + 2 + 1];
++	int err = pt_read(pt.data_addr, b, 19);
++	if (err) {
++		return err;
++	}
++	if (!b[0]) {
++		return 0;               /* no new event: keep contacts */
++	}
++	if (!pt_sum_ok(b, 8)) {
++		return EIO;
++	}
++	uint8_t zero = 0;
++	unsigned n = b[2] & 0x0fu;
++	if (!(b[0] & 0x80u)) {
++		(void)pt_write(pt.data_addr, &zero, 1); /* request/gesture: ack only */
++		return 0;
++	}
++	if (n > PT_MAX) {
++		(void)pt_write(pt.data_addr, &zero, 1);
++		return EIO;
++	}
++	if (n > 1) {
++		err = pt_read(pt.data_addr + 19u, b + 19, (n - 1u) * 8u);
++		if (err) {
++			return err;
++		}
++	}
++	(void)pt_write(pt.data_addr, &zero, 1);
++	if (n && !pt_sum_ok(b + 8, n * 8u + 2u)) {
++		return EIO;
++	}
++	int x[PT_MAX] = {0}, y[PT_MAX] = {0};
++	uint32_t mask = 0;
++	for (unsigned i = 0; i < n; i++) {
++		const uint8_t *p = b + 8 + i * 8u;
++		unsigned id = p[0] >> 4, type = p[0] & 0x0fu;
++		if (type == 1u || type == 3u || id >= PT_MAX) {
++			continue;               /* stylus / invalid */
++		}
++		unsigned gx = p[2] | (unsigned)p[3] << 8, gy = p[4] | (unsigned)p[5] << 8;
++		mask |= 1u << id;
++		x[id] = (int)(gx * PANEL_W / GT_W);
++		y[id] = (int)(gy * PANEL_H / GT_H);
++	}
++	pt_report(mask, x, y);
++	return 0;
++}
++
++static bool
++pt_bringup(void)
++{
++	printf("PLATO TOUCH: clk7=%#x cg0=%#x spi cmd=%#x\n", pt_rd(pt.topck, CLK_CFG_7),
++	    pt_rd(pt.perao, PERAO_CG0), pt_rd(pt.spi, S_CMD));
++	pt_wr(pt.topck, CLK_CFG_7_CLR, SPI_MUX_MASK);
++	pt_wr(pt.topck, CLK_CFG_UPDATE, SPI_MUX_UPD);
++	pt_wr(pt.perao, PERAO_CG0, pt_rd(pt.perao, PERAO_CG0) & ~SPI2_CG);
++	for (unsigned p = 109; p <= 112; p++) {
++		pt_gpio_mode(p, 1);
++	}
++	pt_gpio_mode(PIN_RST, 0);
++	pt_gpio_mode(PIN_IRQ, 0);
++	pt_gpio_mode(PIN_IOVDD, 0);
++	pt_gpio_mode(PIN_AVDD, 0);
++	pt_wr(pt.gpio, GPIO_DIR(PIN_IRQ), pt_rd(pt.gpio, GPIO_DIR(PIN_IRQ)) & ~(1u << (PIN_IRQ % 32u)));
++	/* brl_power_on: reset low, iovdd, 3 ms, avdd, 15 ms, reset high, 100 ms */
++	pt_gpio_out(PIN_RST, 0);
++	pt_sleep_ms(5);
++	pt_gpio_out(PIN_IOVDD, 1);
++	pt_sleep_ms(3);
++	pt_gpio_out(PIN_AVDD, 1);
++	pt_sleep_ms(15);
++	pt_gpio_out(PIN_RST, 1);
++	pt_sleep_ms(120);
++	pt_spi_reset();
++
++	uint8_t v[24] = {0};
++	int err = pt_read(0x10014, v, sizeof(v));
++	printf("PLATO TOUCH: fw err=%d rom %c%c%c%c patch %c%c%c%c spi timeouts %u\n", err,
++	    v[0], v[1], v[2], v[3], v[9], v[10], v[11], v[12], pt.timeouts);
++	if (err) {
++		return false;
++	}
++	uint8_t info[512];
++	for (int tries = 0; tries < 5; tries++, pt_sleep_ms(20)) {
++		bzero(info, sizeof(info));
++		if (pt_read(0x10070, info, 2)) {
++			continue;
++		}
++		unsigned len = info[0] | (unsigned)info[1] << 8;
++		if (len < 80 || len > sizeof(info) || pt_read(0x10070, info, len) ||
++		    !pt_sum_ok(info, len)) {
++			continue;
++		}
++		/* goodix_ic_info: len 2, version 16, feature 10, param, misc */
++		const uint8_t *p = info + 2 + 16 + 10 + 4, *end = info + len;
++		for (int k = 0; k < 5 && p < end; k++) {
++			unsigned cnt = *p++;
++			p += cnt * 2u;
++		}
++		if (p + 48 > end) {
++			continue;
++		}
++		pt.data_addr = pt_le32(p + 44); /* misc.touch_data_addr */
++		printf("PLATO TOUCH: ic info len %u drv %u sen %u touch data %#x\n", len,
++		    info[28], info[29], pt.data_addr);
++		break;
++	}
++	if (!pt.data_addr || pt.data_addr > 0x20000u) {
++		printf("PLATO TOUCH: no touch data address; stopping\n");
++		return false;
++	}
++	return true;
++}
++
++static void
++pt_thread(void *arg, wait_result_t wr)
++{
++	unsigned period = 8, errors = 0;
++	(void)arg;
++	(void)wr;
++	(void)PE_parse_boot_argn("platotouchms", &period, sizeof(period));
++	if (period < 2 || period > 100) {
++		period = 8;
++	}
++	pt.gpio = ml_io_map(PT_GPIO_PA, 0x1000);
++	pt.topck = ml_io_map(PT_TOPCK_PA, 0x1000);
++	pt.perao = ml_io_map(PT_PERAO_PA, 0x1000);
++	pt.spi = ml_io_map(PT_SPI_PA, 0x1000);
++	if (!pt.gpio || !pt.topck || !pt.perao || !pt.spi) {
++		printf("PLATO TOUCH: MMIO mapping failed\n");
++		goto out;
++	}
++	if (!pt_bringup()) {
++		goto out;
++	}
++	sweet_touch_panel_w = PANEL_W;
++	sweet_touch_panel_h = PANEL_H;
++	printf("PLATO TOUCH: GT9916 ready, polling every %u ms\n", period);
++	for (;;) {
++		int err = pt_poll();
++		if (err) {
++			if ((errors++ % 200u) == 0) {
++				printf("PLATO TOUCH: poll err=%d (%u errors, %u timeouts)\n", err,
++				    errors, pt.timeouts);
++			}
++			if (errors == 10) {
++				pt_report(0, pt.x, pt.y);
++			}
++		} else {
++			errors = 0;
++		}
++		pt_sleep_ms(period);
++	}
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++plato_touch_init(void)
++{
++	int enabled = 1;
++	thread_t thread;
++	if (pt.started) {
++		return;
++	}
++	pt.started = true;
++	(void)PE_parse_boot_argn("platotouch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("PLATO TOUCH: disabled (platotouch=0)\n");
++		return;
++	}
++	if (kernel_thread_start(pt_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("PLATO TOUCH: kernel_thread_start failed\n");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b4bb4f..40cc746 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void plato_touch_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -870,6 +871,8 @@ sweet_ufs_init(void)
+ 		sweet_keys_init();
+ 		sweet_touch_init();
+ 		sweet_usb_probe();
++	} else {
++		plato_touch_init();     /* Xiaomi 12T GT9916 on SPI2 */
+ 	}
+ 	return 0;
+ }
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..a4783c5 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -356,6 +356,13 @@ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+  * app-switcher gesture.
+  */
+ #define SWEET_TOUCH_EDGE_PX 48
++/*
++ * PLATO: panel size in the pixels that sweet_hid_touch() gets. sweet's
++ * digitizer reports 1080x2400 panel pixels; the Xiaomi 12T driver
++ * (bsd/dev/plato_touch.c) sets 1220x2712 before its first report.
++ */
++extern "C" int sweet_touch_panel_w, sweet_touch_panel_h;
++int sweet_touch_panel_w = 1080, sweet_touch_panel_h = 2400;
+ class SweetHIDTouch : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDTouch);
+ public:
+@@ -458,22 +465,29 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	int pw = sweet_touch_panel_w, ph = sweet_touch_panel_h;
++	x = x < 0 ? 0 : (x > pw - 1 ? pw - 1 : x);
++	y = y < 0 ? 0 : (y > ph - 1 ? ph - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	/* The presented display is centred on the panel (negative offset when the
++	 * panel is larger, as on plato); clamp touches outside it to its edge. */
++	int ox = (fLogicalW - pw) / 2, oy = (fLogicalH - ph) / 2;
++	int64_t lx = x + ox, ly = y + oy;
++	lx = lx < 0 ? 0 : (lx > fLogicalW - 1 ? fLogicalW - 1 : lx);
++	ly = ly < 0 ? 0 : (ly > fLogicalH - 1 ? fLogicalH - 1 : ly);
++	IOFixed nx = (IOFixed)((lx << 16) / fLogicalW);
++	IOFixed ny = (IOFixed)((ly << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		fEdge[finger] = lx < SWEET_TOUCH_EDGE_PX || lx > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
++		    ly < SWEET_TOUCH_EDGE_PX || ly > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);

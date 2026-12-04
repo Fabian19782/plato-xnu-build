@@ -1,0 +1,90 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 0631685..ff08e9f 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,6 +9,43 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++/* ml_io_map is not exported to IOKit headers; declare it (osfmk/arm/machine_routines.h). */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * PLATO diagnostic (0084): XNU stalls after AppleCLCD on the Xiaomi 12T.
++ * Print timer/GIC state 10 times, 1 s apart, busy-waiting on the counter so
++ * it works even if timer interrupts never arrive.
++ */
++extern "C" volatile uint64_t plato_timer_irqs, plato_irqs_total;
++extern "C" volatile uint32_t plato_irq_last;
++
++static void
++plato_heartbeat(void *arg __unused, wait_result_t wr __unused)
++{
++	/* boot CPU's GICR SGI/PPI frame on MT6895: 0x0c040000 + 0x10000 */
++	volatile uint32_t *sgi = (volatile uint32_t *)ml_io_map(0x0c050000, 0x1000);
++	uint64_t freq = 13000000; /* CNTFRQ on MT6895 */
++	for (unsigned n = 0; n < 10; n++) {
++		uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++		uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++		uint64_t vct = __builtin_arm_rsr64("CNTVCT_EL0");
++		uint64_t daif = __builtin_arm_rsr64("DAIF");
++		uint64_t hppi = __builtin_arm_rsr64("ICC_HPPIR1_EL1");
++		uint64_t pmr = __builtin_arm_rsr64("ICC_PMR_EL1");
++		uint64_t grpen = __builtin_arm_rsr64("ICC_IGRPEN1_EL1");
++		IOLog("PLATO HB %u: irqs=%llu timer=%llu last=%u ctl=0x%llx cval-vct=%lld daif=0x%llx\n",
++		    n, plato_irqs_total, plato_timer_irqs, plato_irq_last, ctl, (long long)(cval - vct), daif);
++		IOLog("PLATO HB %u: GICR grp=0x%x en=0x%x pend=0x%x act=0x%x hppi=%llu pmr=0x%llx grpen1=%llu\n",
++		    n, sgi[0x080 / 4], sgi[0x100 / 4], sgi[0x200 / 4], sgi[0x300 / 4], hppi & 0xffffff, pmr, grpen);
++		uint64_t end = mach_absolute_time() + freq;
++		while (mach_absolute_time() < end) {
++		}
++	}
++	thread_terminate(current_thread());
++}
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+@@ -31,6 +68,10 @@ SweetPlatformExpert::start(IOService *provider)
+ 	}
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
++	thread_t hb;
++	if (kernel_thread_start(&plato_heartbeat, NULL, &hb) == KERN_SUCCESS) {
++		thread_deallocate(hb);
++	}
+ 	return true;
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 24f1abc..ab8fd70 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1846,6 +1846,11 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
+ 	exception_triage(exception, codes, numcodes);
+ 	__builtin_unreachable();
+ }
++/* PLATO diagnostic (0084): virtual-timer interrupts taken. */
++volatile uint64_t plato_timer_irqs;
++volatile uint64_t plato_irqs_total;
++volatile uint32_t plato_irq_last;
++
+ 
+ void
+ sleh_irq(arm_saved_state_t *state)
+@@ -1863,11 +1868,14 @@ sleh_irq(arm_saved_state_t *state)
+ 	 */
+ 	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+ 	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
++	plato_irqs_total++;	/* PLATO diagnostic (0084) */
++	plato_irq_last = intid;
+ 
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+ 	}
+ 	if (intid == sweet_vtimer_intid) {
++		plato_timer_irqs++;	/* PLATO diagnostic (0084) */
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);

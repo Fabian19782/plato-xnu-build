@@ -1,0 +1,60 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d3cc418..6b4bb4f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -500,6 +500,43 @@ ufs_mtk_device_init(void)
+ 	return 0;
+ }
+ 
++/*
++ * PLATO: after the relink the link runs PWM-G1 (a few Mbit/s): dyld page-ins
++ * of the 3 GB shared cache then take minutes and SpringBoard never finishes
++ * starting. Switch to HS-G4 rate B x2 lanes like Linux ufshcd_change_power_mode
++ * (+ ufs-mediatek pre_pwr_change: PA_TXHSADAPTTYPE = INITIAL for G4).
++ */
++#define IS_UPMS         (1u << 4)
++static void
++ufs_mtk_power_up(void)
++{
++	static const uint32_t set[][2] = {
++		{ 0x1583, 4 }, { 0x1580, 2 }, { 0x1584, 1 },
++		{ 0x1568, 4 }, { 0x1560, 2 }, { 0x1569, 1 },
++		{ 0x156A, 2 }, { 0x15D4, 1 },
++		{ 0x15B0, 8191 }, { 0x15B1, 65535 }, { 0x15B2, 32767 },
++		{ 0x15B3, 8191 }, { 0x15B4, 65535 }, { 0x15B5, 32767 },
++		{ 0xD041, 8191 }, { 0xD042, 65535 }, { 0xD043, 32767 },
++	};
++	uint32_t bad = 0;
++	for (unsigned i = 0; i < sizeof(set) / sizeof(set[0]); i++) {
++		if (ufs_uic(0x02, MIB(set[i][0], 0), set[i][1], NULL)) {
++			bad |= 1u << i;
++		}
++	}
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	ufs_wr(REG_UCMDARG1, MIB(0x1571, 0));
++	ufs_wr(REG_UCMDARG2, 0);
++	ufs_wr(REG_UCMDARG3, 0x11);             /* PA_PWRMODE: FAST rx | FAST tx */
++	ufs_wr(REG_UICCMD, 0x02);
++	for (int i = 0; i < 100000 && !(ufs_rd(REG_IS) & IS_UPMS); i++) {
++		delay(10);
++	}
++	uint32_t is = ufs_rd(REG_IS), hcs = ufs_rd(REG_HCS);
++	ufs_wr(REG_IS, is);
++	printf("SWEET UFS: power mode HS-G4x2: bad 0x%x is 0x%x upmcrs %u\n", bad, is, (hcs >> 8) & 7);
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -778,6 +815,11 @@ sweet_ufs_init(void)
+ 	if (!error && reinit) {
+ 		error = ufs_mtk_device_init();
+ 	}
++	uint32_t hs = 1;
++	PE_parse_boot_argn("ufshs", &hs, sizeof(hs));
++	if (!error && reinit && hs) {
++		ufs_mtk_power_up();
++	}
+ 	if (!error) {
+ 		/*
+ 		 * PLATO: Qualcomm keeps userdata on LUN 0; MediaTek (Xiaomi 12T) on LUN 2
