@@ -1,0 +1,413 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9969739..7104aa5 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -3,6 +3,15 @@
+  * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+  * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
+  * See report.md for binary evidence, register provenance and integration.
++ *
++ * PLATO (Xiaomi 12T): sweetbattery=2 reads the TI bq27z561 fuel gauge (0x55)
++ * on the MediaTek I2C controller at 0x11d04000 (DT i2c@11d04000,
++ * "mediatek,mt6983-i2c": mt_i2c_regs_v2, FIFO mode for <= 16 bytes, as
++ * Xiaomi drivers/i2c/busses/i2c-mt65xx.c mtk_i2c_do_transfer WRRD). LK has
++ * already set the bus timing and clocks (its charger code reads the gauge).
++ * Gauge registers (Xiaomi drivers/power/xm_charge/bq27z561.c): 0x06 temp
++ * 0.1 K, 0x08 mV, 0x0a BatteryStatus (bit 6 DSG, bit 5 FC), 0x0c mA
++ * (signed, + = charging), 0x10 RM mAh, 0x12 FCC mAh, 0x2a cycles, 0x2c SOC %.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -15,6 +24,79 @@
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/* ---- PLATO: MediaTek I2C (FIFO mode) + bq27z561 ---- */
++#define PB_I2C_PA               0x11d04000u
++#define PB_GAUGE                0x55u
++#define PB_DATA_PORT            0x00u
++#define PB_SLAVE_ADDR           0x04u
++#define PB_INTR_MASK            0x08u
++#define PB_INTR_STAT            0x0cu
++#define PB_CONTROL              0x10u
++#define PB_TRANSFER_LEN         0x14u
++#define PB_TRANSAC_LEN          0x18u
++#define PB_START                0x24u
++#define PB_FIFO_ADDR_CLR        0x38u
++#define PB_TRANSFER_LEN_AUX     0x44u
++#define PB_ST_RS                (1u << 4)
++#define PB_ST_ARB_LOST          (1u << 3)
++#define PB_ST_HS_NACK           (1u << 2)
++#define PB_ST_ACKERR            (1u << 1)
++#define PB_ST_COMP              (1u << 0)
++#define PB_ST_ALL               (PB_ST_RS | PB_ST_ARB_LOST | PB_ST_HS_NACK | PB_ST_ACKERR | PB_ST_COMP)
++#define PB_CTL_RS               (1u << 1)
++#define PB_CTL_DMA_EN           (1u << 2)
++#define PB_CTL_DIR_CHANGE       (1u << 4)
++#define PB_CTL_DMAACK_EN        (1u << 8)
++#define PB_CTL_ASYNC_MODE       (1u << 9)
++#define PB_START_GO             (1u << 0)
++#define PB_RS_MUL_TRIG          (1u << 14)
++
++static volatile uint8_t *pb_i2c;
++static unsigned pb_errors;
++
++static inline void pb_w16(unsigned off, unsigned v) { *(volatile uint16_t *)(pb_i2c + off) = (uint16_t)v; }
++static inline unsigned pb_r16(unsigned off) { return *(volatile uint16_t *)(pb_i2c + off); }
++
++/* One register read: write the command byte, repeated start, read 2 bytes. */
++static bool
++pb_read_word(unsigned reg, uint16_t *out)
++{
++	unsigned ctl = pb_r16(PB_CONTROL) & ~(PB_CTL_DIR_CHANGE | PB_CTL_RS | PB_CTL_DMA_EN |
++	    PB_CTL_DMAACK_EN | PB_CTL_ASYNC_MODE);
++	pb_w16(PB_CONTROL, ctl | PB_CTL_DIR_CHANGE | PB_CTL_RS);
++	pb_w16(PB_SLAVE_ADDR, PB_GAUGE << 1);
++	pb_w16(PB_INTR_STAT, PB_ST_ALL);
++	pb_w16(PB_FIFO_ADDR_CLR, 1);
++	pb_w16(PB_INTR_MASK, 0);                /* polled; no interrupt */
++	pb_w16(PB_TRANSFER_LEN, 1);
++	pb_w16(PB_TRANSFER_LEN_AUX, 2);
++	pb_w16(PB_TRANSAC_LEN, 2);
++	*(volatile uint8_t *)(pb_i2c + PB_DATA_PORT) = (uint8_t)reg;
++	pb_w16(PB_START, PB_START_GO | PB_RS_MUL_TRIG);
++	unsigned st = 0;
++	for (unsigned i = 0; i < 2000; i++) {   /* <= ~20 ms */
++		st = pb_r16(PB_INTR_STAT);
++		if (st & (PB_ST_COMP | PB_ST_ACKERR | PB_ST_HS_NACK | PB_ST_ARB_LOST)) {
++			break;
++		}
++		IODelay(10);
++	}
++	pb_w16(PB_INTR_STAT, PB_ST_ALL);
++	if (!(st & PB_ST_COMP) || (st & (PB_ST_ACKERR | PB_ST_HS_NACK | PB_ST_ARB_LOST))) {
++		if (pb_errors++ < 8) {
++			IOLog("SWEET BATTERY: gauge reg 0x%02x failed: stat 0x%x start 0x%x ctl 0x%x\n",
++			    reg, st, pb_r16(PB_START), pb_r16(PB_CONTROL));
++		}
++		pb_w16(PB_FIFO_ADDR_CLR, 1);
++		return false;
++	}
++	unsigned lo = *(volatile uint8_t *)(pb_i2c + PB_DATA_PORT);
++	unsigned hi = *(volatile uint8_t *)(pb_i2c + PB_DATA_PORT);
++	*out = (uint16_t)(lo | (hi << 8));
++	return true;
++}
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -26,8 +108,10 @@ public:
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
++	bool fTimerAdded, fRunning, fReal, fPlato;
++	bool pollPlato(void);
+ 	int fLastMode;
++	int fTempCenti;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -51,7 +135,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	}
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+-	fTimerAdded = fRunning = fReal = false;
++	fTimerAdded = fRunning = fReal = fPlato = false;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -72,6 +156,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 		}
+ 	}
+ 	fLastMode = -1;
++	fTempCenti = 2500;
+ 	return true;
+ }
+ 
+@@ -101,11 +186,12 @@ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Use consistent mAh units (DT nominal=5020; 12T 5000). powerd computes C*100/M. */
++	const unsigned design = fPlato ? 5000u : 5020u;
++	const unsigned capacity = (design * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(design);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,11 +205,11 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", design);
++	putNumber("DesignCapacity", design);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C (gauge-measured on PLATO). */
++	putNumber("Temperature", (UInt32)fTempCenti);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+@@ -137,7 +223,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, design, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -154,7 +240,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    !measured ? "static fallback" : fPlato ? "bq27z561 gauge" : "PM6150 / estimated SOC",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -203,9 +289,46 @@ SweetBattery::estimatePercent(unsigned mv)
+ 	return 100;
+ }
+ 
++bool
++SweetBattery::pollPlato(void)
++{
++	uint16_t soc, mv, flags, cur, temp;
++	if (!pb_read_word(0x2c, &soc) || !pb_read_word(0x08, &mv) ||
++	    !pb_read_word(0x0a, &flags) || !pb_read_word(0x0c, &cur) ||
++	    !pb_read_word(0x06, &temp)) {
++		return false;
++	}
++	if (soc > 100 || mv < 2800 || mv > 4600) {
++		if (pb_errors++ < 8) {
++			IOLog("SWEET BATTERY: implausible gauge data soc %u mv %u\n", soc, mv);
++		}
++		return false;
++	}
++	int ma = (int16_t)cur;                  /* TI: + = charging, as IOPMPowerSource */
++	bool charging = ma > 10;
++	bool external = charging || !(flags & 0x40u);   /* DSG clear: not discharging */
++	bool full = external && (flags & 0x20u) && !charging;
++	if (temp > 2231 && temp < 3731) {       /* -50 .. +100 C */
++		fTempCenti = ((int)temp - 2731) * 10;
++	}
++	static unsigned logged;
++	if (logged++ < 3) {
++		IOLog("SWEET BATTERY: gauge soc %u%% %umV %dmA flags 0x%x temp %d.%dC\n", soc, mv, ma,
++		    flags, fTempCenti / 100, (fTempCenti % 100) / 10);
++	}
++	publish(full ? 100 : soc, mv, ma, external, external, charging, full, true, true);
++	return true;
++}
++
+ void
+ SweetBattery::poll(void)
+ {
++	if (fPlato) {
++		if (!pollPlato()) {
++			publish(100, 4200, 0, true, true, false, true, false, false);
++		}
++		return;
++	}
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+@@ -265,9 +388,14 @@ SweetBattery::start(IOService *provider)
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++	if (real == 2) {
++		pb_i2c = (volatile uint8_t *)ml_io_map(PB_I2C_PA, 0x1000);
++		fPlato = pb_i2c != NULL;
++		IOLog("SWEET BATTERY: PLATO gauge on I2C 0x%x: %s\n", PB_I2C_PA, fPlato ? "mapped" : "map failed");
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+-	if (fReal) {
++	if (fReal || fPlato) {
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+@@ -275,7 +403,7 @@ SweetBattery::start(IOService *provider)
+ 			fRunning = true;
+ 			fTimer->setTimeoutMS(30000);
+ 		} else {
+-			fReal = false;
++			fReal = fPlato = false;
+ 			poll();
+ 			IOLog("SWEET BATTERY: timer unavailable; static fallback\n");
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4d1efb2..38fd7dc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -40,6 +40,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
++#include <libkern/c++/OSSerialize.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+@@ -167,6 +168,139 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++
++/*
++ * PLATO brightness. CoreBrightness (CBDisplayContaineriOS) treats a service
++ * that conforms to AppleARMBacklight as the built-in display's backlight and
++ * reads IODisplayParameters -> brightness -> {min, max, value}. Writes come
++ * through setProperties: the first ones are logged in full, and a brightness
++ * value found in them goes to the shim's panel refresher through the flip
++ * mailbox: [4] = seq << 16 | level (0..2047, panel DCS 0x51), [5] = done.
++ */
++#define PLATO_BL_MAX            65536u
++#define PLATO_BL_LEVEL_MAX      2047u
++#define PLATO_BL_LEVEL_MIN      4u
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	volatile uint32_t *fMB;
++	uint32_t fSeq, fValue, fLogged;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	void publishParams(void);
++	void apply(uint32_t value);
++	static bool findValue(OSObject *o, int depth, uint32_t *out);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publishParams(void)
++{
++	OSDictionary *params = OSDictionary::withCapacity(1);
++	OSDictionary *bri = OSDictionary::withCapacity(3);
++	OSNumber *mn = OSNumber::withNumber(0ULL, 32);
++	OSNumber *mx = OSNumber::withNumber((unsigned long long)PLATO_BL_MAX, 32);
++	OSNumber *val = OSNumber::withNumber((unsigned long long)fValue, 32);
++	if (params && bri && mn && mx && val) {
++		bri->setObject("min", mn);
++		bri->setObject("max", mx);
++		bri->setObject("value", val);
++		params->setObject("brightness", bri);
++		setProperty("IODisplayParameters", params);
++	}
++	OSSafeReleaseNULL(val);
++	OSSafeReleaseNULL(mx);
++	OSSafeReleaseNULL(mn);
++	OSSafeReleaseNULL(bri);
++	OSSafeReleaseNULL(params);
++}
++
++bool
++AppleARMBacklight::findValue(OSObject *o, int depth, uint32_t *out)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, o);
++	if (n != NULL) {
++		*out = n->unsigned32BitValue();
++		return true;
++	}
++	OSDictionary *d = OSDynamicCast(OSDictionary, o);
++	if (d == NULL || depth > 3) {
++		return false;
++	}
++	static const char *const keys[] = {"value", "brightness", "IODisplayParameters",
++		                           "DisplayBrightness", "Brightness"};
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		OSObject *v = d->getObject(keys[i]);
++		if (v != NULL && findValue(v, depth + 1, out)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++AppleARMBacklight::apply(uint32_t value)
++{
++	if (value > PLATO_BL_MAX) {
++		value = PLATO_BL_MAX;
++	}
++	fValue = value;
++	uint32_t level = (uint32_t)(((uint64_t)value * PLATO_BL_LEVEL_MAX + PLATO_BL_MAX / 2) / PLATO_BL_MAX);
++	if (level < PLATO_BL_LEVEL_MIN) {
++		level = PLATO_BL_LEVEL_MIN;
++	}
++	if (fMB != NULL) {
++		fMB[4] = (++fSeq << 16) | level;
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	publishParams();
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	if (fLogged < 32) {
++		fLogged++;
++		OSSerialize *ser = OSSerialize::withCapacity(256);
++		if (ser != NULL && properties->serialize(ser)) {
++			IOLog("PLATO BL: %s setProperties %s (last panel cmd intsta 0x%x, %u sent)\n", name,
++			    ser->text(), fMB ? fMB[6] : 0, fMB ? fMB[7] : 0);
++		}
++		OSSafeReleaseNULL(ser);
++	}
++	uint32_t value;
++	if (!findValue(properties, 0, &value)) {
++		return kIOReturnUnsupported;
++	}
++	apply(value);
++	return kIOReturnSuccess;
++}
++
++static void
++plato_backlight_start(IOService *provider, volatile uint32_t *mb)
++{
++	AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++	if (bl == NULL || !bl->init()) {
++		OSSafeReleaseNULL(bl);
++		return;
++	}
++	bl->fMB = mb;
++	bl->fValue = PLATO_BL_MAX / 2;
++	bl->publishParams();
++	if (bl->attach(provider)) {
++		if (bl->start(provider)) {
++			bl->registerService();
++			IOLog("PLATO BL: AppleARMBacklight up (panel DCS 0x51 via shim mailbox)\n");
++		} else {
++			bl->detach(provider);
++		}
++	}
++	bl->release();
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -225,6 +359,9 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
++	if (fFlipMB != NULL) {
++		plato_backlight_start(this, fFlipMB);
++	}
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
