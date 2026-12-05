@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/plato_touch.c b/bsd/dev/plato_touch.c
-index a4eed99..3cff0ab 100644
+index a4eed99..e2659a1 100644
 --- a/bsd/dev/plato_touch.c
 +++ b/bsd/dev/plato_touch.c
 @@ -28,6 +28,7 @@
@@ -22,14 +22,14 @@ index a4eed99..3cff0ab 100644
 + *   read through PMIF software channel 2 (spmi-mtk-pmif-core.c mt6xxx_regs).
 + * sweet_hid_key: 0 power, 1 volume up, 2 volume down.
 + */
-+static volatile uint32_t *pk_kpd, *pk_pmif;
-+static uint32_t pk_prev;
++static volatile unsigned int *pk_kpd, *pk_pmif;
++static unsigned int pk_prev;
 +
 +static int
-+pk_spmi_read(uint32_t sid, uint32_t addr, uint32_t *val)
++pk_spmi_read(unsigned int sid, unsigned int addr, unsigned int *val)
 +{
-+	volatile uint32_t *acc = pk_pmif + 0x880 / 4, *rdata = pk_pmif + 0x894 / 4;
-+	volatile uint32_t *vldclr = pk_pmif + 0x8a4 / 4, *sta = pk_pmif + 0x8a8 / 4;
++	volatile unsigned int *acc = pk_pmif + 0x880 / 4, *rdata = pk_pmif + 0x894 / 4;
++	volatile unsigned int *vldclr = pk_pmif + 0x8a4 / 4, *sta = pk_pmif + 0x8a8 / 4;
 +	int n;
 +
 +	for (n = 0; ((*sta >> 1) & 7) != 0; n++) {      /* SWINF_IDLE */
@@ -54,11 +54,11 @@ index a4eed99..3cff0ab 100644
 +static void
 +pk_poll(void)
 +{
-+	uint32_t top = 0, keys;
++	unsigned int top = 0, keys;
 +
 +	if (pk_kpd == NULL) {
-+		pk_kpd = (volatile uint32_t *)ml_io_map(0x1c00e000, 0x1000);
-+		pk_pmif = (volatile uint32_t *)ml_io_map(0x1c804000, 0x1000);
++		pk_kpd = (volatile unsigned int *)ml_io_map(0x1c00e000, 0x1000);
++		pk_pmif = (volatile unsigned int *)ml_io_map(0x1c804000, 0x1000);
 +		if (pk_kpd == NULL || pk_pmif == NULL) {
 +			return;
 +		}
