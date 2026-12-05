@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 03bdf7b..27b924e 100644
+index 03bdf7b..6486c4a 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -133,6 +133,14 @@ public:
@@ -25,7 +25,7 @@ index 03bdf7b..27b924e 100644
  
  void
  AppleCLCD::setupFlip(void)
-@@ -497,6 +506,19 @@ AppleCLCD::setupFlip(void)
+@@ -497,6 +506,18 @@ AppleCLCD::setupFlip(void)
  	}
  	fFlipReq = mb[1] & 0xff;
  	fFlipSeq = mb[1] >> 8;
@@ -38,14 +38,13 @@ index 03bdf7b..27b924e 100644
 +		fHwScale = true;
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +		mb[11] = 1;
-+		IOLog("SWEET FB: display hardware scaling %ux%u pitch %u -> panel %ux%u
-+",
++		IOLog("SWEET FB: display hardware scaling %ux%u pitch %u -> panel %ux%u\n",
 +		    fLogicalW, fLogicalH, fHwPitch, fWidth, fHeight);
 +	}
  	fFlipMB = mb;
  	IOLog("SWEET FB: page flip via shim mailbox 0x%llx, 3 buffers, frame 0x%llx\n", pa, frame);
  }
-@@ -605,10 +627,11 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -605,10 +626,11 @@ AppleCLCD::present(const uint8_t *rec)
  		 * (nearest pixel); SweetHID maps touches the same way. Otherwise
  		 * logical (presented) display coordinates -> panel coordinates.
  		 */
@@ -61,7 +60,7 @@ index 03bdf7b..27b924e 100644
  			dx -= fOffX;
  			dy -= fOffY;
  		}
-@@ -664,7 +687,7 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -664,7 +686,7 @@ AppleCLCD::present(const uint8_t *rec)
  			}
  		} else if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
