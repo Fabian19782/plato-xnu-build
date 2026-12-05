@@ -57,12 +57,14 @@ PLATO = dict(
     fb=(0xfd91f000, 1248 * 4 * 2720), fb_w=1220, fb_h=2712, fb_stride=1248 * 4,
     ncpus=7, cores=(0, 1, 2, 4, 5, 6, 7), ecid=0x504c41544f000001,  # 'PLATO' + 1, synthetic
 )
-# PLATO_CORES=0,4,5,6,7: list only these cores (XNU here treats all cores alike, so threads of
-# the CPU renderer often run on the ~3x slower A55s; core 0 is the boot core and must stay).
+# PLATO_CORES=4,5,6,7: list only these cores (XNU here treats all cores alike, so threads of
+# the CPU renderer often run on the ~3x slower A55s). The FIRST core listed is XNU's boot core
+# ("running"): the shim starts XNU there (package.sh passes it as XNU_BOOT_CORE) and turns
+# core 0 off when that is not core 0. Core 3 is the shim's panel refresher.
 if os.environ.get('PLATO_CORES'):
     PLATO['cores'] = tuple(int(c) for c in os.environ['PLATO_CORES'].split(','))
     PLATO['ncpus'] = len(PLATO['cores'])
-    assert PLATO['cores'][0] == 0 and 3 not in PLATO['cores'], 'core 0 boots, core 3 is the shim refresher'
+    assert 3 not in PLATO['cores'], 'core 3 is the shim refresher'
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
 # derives product type, device class, home-button-less UI, artwork etc. from
@@ -190,7 +192,7 @@ def build(seed=None, qemu=False, highmem=False, plato=False):
             ('cluster-core-id', u32(core)),
             ('l2-cache-id', u32(core)),  # distinct per-core L2 nodes in live FDT
             ('l3-cache-id', u32(0)),     # shared L3
-            ('state', cstr('running' if core == 0 else 'stopped')),
+            ('state', cstr('running' if idx == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
             ('clock-frequency', u32(2304000000 if core >= 6 else 1804800000)),
             ('bus-frequency', u32(100000000)),

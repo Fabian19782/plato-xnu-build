@@ -1,0 +1,44 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 97e541c..6d085d4 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -126,10 +126,39 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++static void
++sweet_early_hex(const char *label, uint64_t v)
++{
++	static const char hex[] = "0123456789abcdef";
++	sweet_early_string(label);
++	for (int sh = 60; sh >= 0; sh -= 4) {
++		sweet_early_putc(hex[(v >> sh) & 0xf]);
++	}
++	sweet_early_putc('\n');
++}
++
++static uint64_t
++sweet_early_at(uint64_t va)
++{
++	uint64_t par;
++	__asm__ volatile ("at s1e1w, %1\n\tisb\n\tmrs %0, PAR_EL1" : "=r"(par) : "r"(va) : "memory");
++	return par;
++}
++
+ void
+ sweet_early_relocate(uint64_t base)
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
++	/*
++	 * PLATO boot on an A78 (core 4) hung right here: set_mmu_ttb_alternate
++	 * switches TTBR1 without invalidating the TLB, and stale bootstrap
++	 * translations next to the new block can raise a TLB conflict abort on
++	 * Cortex-A78 (the A55 boot core tolerated it). Show the translation of
++	 * the new alias, invalidate, show it again, then switch.
++	 */
++	sweet_early_hex("SWEET EARLY fb alias PAR ", sweet_early_at(base));
++	__asm__ volatile ("dsb ishst\n\ttlbi vmalle1is\n\tdsb ish\n\tisb" ::: "memory");
++	sweet_early_hex("SWEET EARLY after TLBI PAR ", sweet_early_at(base));
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
