@@ -1,0 +1,35 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 7104aa5..1691d19 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -375,7 +375,7 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(self->fPlato ? 10000 : 30000);
+ 	}
+ }
+ 
+@@ -401,7 +401,7 @@ SweetBattery::start(IOService *provider)
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(fPlato ? 10000 : 30000);
+ 		} else {
+ 			fReal = fPlato = false;
+ 			poll();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 38fd7dc..03bdf7b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -290,6 +290,8 @@ plato_backlight_start(IOService *provider, volatile uint32_t *mb)
+ 	bl->fMB = mb;
+ 	bl->fValue = PLATO_BL_MAX / 2;
+ 	bl->publishParams();
++	/* backboardd: IOServiceGetMatchingService({IOPropertyMatch: {backlight-control: true}}) */
++	bl->setProperty("backlight-control", true);
+ 	if (bl->attach(provider)) {
+ 		if (bl->start(provider)) {
+ 			bl->registerService();
