@@ -1,0 +1,36 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 2545cf9..1952901 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -144,10 +144,18 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		}
+ 		IOSleep(1);
+ 	}
+-	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
+-	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+-		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
++	/*
++	 * The supplied ADT lists the boot CPU first ("running"). PLATO may boot
++	 * on another core than MPIDR 0 (an A78, PLATO_CORES=4,...): require
++	 * logical CPU 0 and an ADT MPIDR that matches the core XNU booted on.
++	 */
++	uint64_t boot_mpidr = __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL;
++	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != boot_mpidr ||
++	    cpu_number() != 0) {
++		panic("SWEET CPU: boot CPU mismatch: logical %u ADT MPIDR 0x%x, running on 0x%llx (cpu %d)",
++		    topology->boot_cpu->cpu_id, topology->boot_cpu->phys_id, boot_mpidr, cpu_number());
+ 	}
++	IOLog("SWEET CPU: boot CPU logical 0 = MPIDR 0x%llx\n", boot_mpidr);
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+ 		kern_return_t kr = processor_start(cpu->machProcessor);
+@@ -234,7 +242,8 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+ 	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
+ 	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
+-	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
++	if (start_paddr != 0 || arg_paddr != 0 ||
++	    cpu->phys_id == ml_get_topology_info()->boot_cpu->phys_id ||
+ 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
+ 		panic("SWEET CPU: cpu=%u unsupported restart", getCPUNumber());
+ 	}
