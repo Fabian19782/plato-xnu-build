@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/plato_touch.c b/bsd/dev/plato_touch.c
-index a4eed99..e2659a1 100644
+index a4eed99..7c717f8 100644
 --- a/bsd/dev/plato_touch.c
 +++ b/bsd/dev/plato_touch.c
 @@ -28,6 +28,7 @@
@@ -10,11 +10,10 @@ index a4eed99..e2659a1 100644
  extern int sweet_touch_panel_w, sweet_touch_panel_h;
  void plato_touch_init(void);
  
-@@ -379,6 +380,68 @@ pt_bringup(void)
+@@ -379,6 +380,67 @@ pt_bringup(void)
  	return true;
  }
  
-+static void
 +/*
 + * Buttons, polled from this thread (one poll per touch period):
 + *   volume down: MediaTek keypad kp@1c00e000, KP_MEM1 (+0x4) bit 0, 0 = pressed;
@@ -79,7 +78,7 @@ index a4eed99..e2659a1 100644
  static void
  pt_thread(void *arg, wait_result_t wr)
  {
-@@ -416,6 +479,7 @@ pt_thread(void *arg, wait_result_t wr)
+@@ -416,6 +478,7 @@ pt_thread(void *arg, wait_result_t wr)
  		} else {
  			errors = 0;
  		}
